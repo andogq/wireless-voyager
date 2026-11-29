@@ -1,13 +1,13 @@
 [package]
 name = "hid"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 
 [dependencies]
-derive_more = { version = "2.1.1", features = ["deref", "deref_mut"] }
-strum = { version = "0.28.0", features = ["derive"] }
-thiserror = "2.0.21"
+derive_more.workspace = true
+strum.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
-mockall = "0.15.0"
-rstest = "0.29.0"
+mockall.workspace = true
+rstest.workspace = true
