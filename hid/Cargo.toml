@@ -1,0 +1,13 @@
+[package]
+name = "hid"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+derive_more = { version = "2.1.1", features = ["deref", "deref_mut"] }
+strum = { version = "0.28.0", features = ["derive"] }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+mockall = "0.15.0"
+rstest = "0.29.0"
