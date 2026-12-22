@@ -1,6 +1,11 @@
+use std::ops::Range;
+
 use derive_more::{Deref, DerefMut};
 use strum::FromRepr;
 use thiserror::Error;
+
+mod parser;
+mod storage;
 
 #[derive(Clone, Copy, Debug, FromRepr, PartialEq)]
 #[repr(u8)]
@@ -187,9 +192,9 @@ impl From<u8> for CollectionType {
 }
 
 trait ItemVisitor<'r> {
-    fn visit_item(&mut self, item_tag: ItemTag, partial_descriptor: &'r [u8]) {
+    fn visit_item(&mut self, item_tag: ItemTag, item_size: usize) {
         let _ = item_tag;
-        let _ = partial_descriptor;
+        let _ = item_size;
     }
 
     fn visit_input(&mut self, parts: ItemParts) {
@@ -281,7 +286,7 @@ fn visit_next_report_item<'r>(
     let item_tag_byte = *report_descriptor.first()?;
     let item_tag = ItemTag::try_from(item_tag_byte).unwrap();
 
-    visitor.visit_item(item_tag, report_descriptor);
+    visitor.visit_item(item_tag, item_tag.size() + 1);
 
     let bit_width = item_tag.size();
     let (data, remaining) = report_descriptor[1..].split_at(bit_width);
@@ -416,7 +421,7 @@ state_table_fields! {
 state_table_fields! {
     /// State which will be cleared after each `Main` item.
     #[derive(Clone, Debug, Default)]
-    struct LocalState<'r> {
+    struct LocalState {
         usage, set_usage [0]: u32,
         usage_minimum, set_usage_minimum [1]: u32,
         usage_maximum, set_usage_maximum [2]: u32,
@@ -428,13 +433,15 @@ state_table_fields! {
         string_maximum, set_string_maximum [8]: u32,
         delimiter, set_delimiter [9]: u32,
 
-        first_usage, set_first_usage [10]: &'r [u8],
-        last_usage_value, set_last_usage_value [11]: u32,
+        usage_start, set_usage_start [10]: usize,
+        usage_size_hint, set_usage_size_hint [11]: usize,
+
+        last_usage_value, set_last_usage_value [12]: u32,
     }
 }
 
-impl<'r> LocalState<'r> {
-    fn create_field(self, state: &GlobalState) -> HidField<'r> {
+impl LocalState {
+    fn create_field(self, state: &GlobalState, offset: usize) -> HidField {
         HidField {
             report_size: state.report_size(),
             report_count: state.report_count(),
@@ -454,7 +461,16 @@ impl<'r> LocalState<'r> {
             },
             unit_exponent: state.unit_exponent(),
             unit: state.unit(),
-            usage: FieldUsages::new(state.usage_page(), self.first_usage().unwrap_or_default()),
+            usage: self
+                .usage_start()
+                .map(|start| {
+                    FieldUsages::new(
+                        state.usage_page().unwrap_or(0),
+                        start..offset,
+                        self.usage_size_hint().unwrap_or(0),
+                    )
+                })
+                .unwrap_or_default(),
 
             // TODO: These need to be modelled properly.
             designator: MinMaxIndex::default(),
@@ -498,7 +514,7 @@ impl<T> MinMaxIndex<T> {
 }
 
 #[derive(Clone, Debug, Default)]
-struct HidField<'r> {
+struct HidField {
     /// Size of this field in bits.
     pub report_size: Option<u32>,
     /// Number of times this field appears in the report.
@@ -509,196 +525,126 @@ struct HidField<'r> {
     pub unit_exponent: Option<u32>,
     pub unit: Option<u32>,
 
-    pub usage: FieldUsages<'r>,
+    pub usage: FieldUsages,
     pub designator: MinMaxIndex<u32>,
     pub string: MinMaxIndex<u32>,
 }
 
-#[cfg_attr(test, mockall::automock)]
-trait FieldUsageVisitor {
-    fn visit_usage(&mut self, usage: u32) {
-        let _ = usage;
-    }
-
-    fn visit_range(&mut self, min: u32, max: u32) {
-        let _ = min;
-        let _ = max;
-    }
-}
 #[derive(Clone, Debug, Default)]
-struct FieldUsages<'r> {
-    usage_page: Option<u16>,
-    descriptor: &'r [u8],
+struct FieldUsages {
+    usage_page: u16,
+    descriptor_range: Range<usize>,
+    size_hint: usize,
 }
-impl<'r> FieldUsages<'r> {
-    fn new(usage_page: Option<u16>, descriptor: &'r [u8]) -> Self {
+impl FieldUsages {
+    pub fn new(usage_page: u16, descriptor_range: Range<usize>, size_hint: usize) -> Self {
         Self {
             usage_page,
-            descriptor,
+            descriptor_range,
+            size_hint,
         }
     }
 
-    pub fn visit(&self, visitor: &mut impl FieldUsageVisitor) {
-        struct UsageItemVisitor<'v, V> {
-            field_visitor: &'v mut V,
-            done: bool,
-            usage_page: Option<u16>,
-            usage_minimum: Option<u32>,
-            usage_maximum: Option<u32>,
-        }
-        impl<'v, V> UsageItemVisitor<'v, V>
-        where
-            V: FieldUsageVisitor,
-        {
-            fn new(usage_page: Option<u16>, field_visitor: &'v mut V) -> Self {
-                Self {
-                    field_visitor,
-                    done: false,
-                    usage_page,
-                    usage_minimum: None,
-                    usage_maximum: None,
-                }
-            }
+    pub fn is_empty(&self) -> bool {
+        self.size_hint == 0
+    }
 
-            fn process_usage_value(&self, mut usage: u32, bit_width: usize) -> u32 {
-                if bit_width <= 16
-                    && let Some(usage_page) = self.usage_page
-                {
-                    usage |= (usage_page as u32) << 16;
-                }
-
-                usage
-            }
-        }
-        impl<'v, V> ItemVisitor<'_> for UsageItemVisitor<'v, V>
-        where
-            V: FieldUsageVisitor,
-        {
-            fn visit_usage(&mut self, mut usage: u32, bit_width: usize) {
-                if self.done {
-                    return;
-                }
-
-                // If the usage is 16 or less bits, the page is used for the upper 16 bits.
-                if bit_width <= 16
-                    && let Some(usage_page) = self.usage_page
-                {
-                    usage |= (usage_page as u32) << 16;
-                }
-
-                self.field_visitor.visit_usage(usage);
-            }
-
-            fn visit_usage_minimum(&mut self, usage_minimum: u32, bit_width: usize) {
-                if self.done {
-                    return;
-                }
-
-                self.usage_minimum = Some(self.process_usage_value(usage_minimum, bit_width));
-            }
-
-            fn visit_usage_maximum(&mut self, usage_maximum: u32, bit_width: usize) {
-                if self.done {
-                    return;
-                }
-
-                self.usage_maximum = Some(self.process_usage_value(usage_maximum, bit_width));
-            }
-
-            fn visit_usage_page(&mut self, usage_page: u16) {
-                self.usage_page = Some(usage_page);
-            }
-
-            // If any main item is encountered, then the usages are complete.
-            fn visit_input(&mut self, _: ItemParts) {
-                self.done = true;
-            }
-            fn visit_output(&mut self, _: ItemParts) {
-                self.done = true;
-            }
-            fn visit_feature(&mut self, _: ItemParts) {
-                self.done = true;
-            }
-            fn visit_collection(&mut self, _: CollectionType) {
-                self.done = true;
-            }
-            fn visit_end_collection(&mut self) {
-                self.done = true;
-            }
-        }
-
-        let mut usage_item_visitor = UsageItemVisitor::new(self.usage_page, visitor);
-        let mut descriptor = self.descriptor;
-        while let Some(remaining) = visit_next_report_item(descriptor, &mut usage_item_visitor) {
-            // Early return if we're finished.
-            if usage_item_visitor.done {
-                break;
-            }
-
-            descriptor = remaining;
-        }
-
-        // Min/max only gets emitted once at the end.
-        if let (Some(min), Some(max)) = (
-            usage_item_visitor.usage_minimum,
-            usage_item_visitor.usage_maximum,
-        ) {
-            visitor.visit_range(min, max);
+    pub fn iter<'r>(&self, descriptor: &'r [u8]) -> FieldUsagesIter<'r> {
+        FieldUsagesIter {
+            partial_descriptor: &descriptor[self.descriptor_range.clone()],
+            state: FieldUsagesIterState::new(self.usage_page),
         }
     }
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FieldUsageValue {
     Value(u32),
     Range(u32, u32),
 }
-impl<T> PartialEq<T> for FieldUsages<'_>
-where
-    T: AsRef<[FieldUsageValue]>,
-{
-    fn eq(&self, other: &T) -> bool {
-        struct Visitor<'t> {
-            data: &'t [FieldUsageValue],
-            error: bool,
+
+struct FieldUsagesIterState {
+    usage_page: u16,
+    usage_min: Option<u32>,
+    usage_max: Option<u32>,
+}
+impl FieldUsagesIterState {
+    fn new(usage_page: u16) -> Self {
+        Self {
+            usage_page,
+            usage_min: None,
+            usage_max: None,
         }
-        impl<'t> Visitor<'t> {
-            fn new(data: &'t [FieldUsageValue]) -> Self {
-                Self { data, error: false }
-            }
+    }
 
-            fn expect(&mut self, expected: FieldUsageValue) {
-                if self.data.is_empty() {
-                    self.error = true;
-                    return;
-                }
-                let ([test], remaining) = self.data.split_at(1) else {
-                    self.error = true;
-                    return;
-                };
-                if *test != expected {
-                    self.error = true;
-                    return;
-                }
-                self.data = remaining;
-            }
-
-            fn valid(&self) -> bool {
-                !self.error && self.data.is_empty()
-            }
-        }
-        impl<'t> FieldUsageVisitor for Visitor<'t> {
-            fn visit_usage(&mut self, usage: u32) {
-                self.expect(FieldUsageValue::Value(usage));
-            }
-
-            fn visit_range(&mut self, min: u32, max: u32) {
-                self.expect(FieldUsageValue::Range(min, max));
-            }
+    fn process_usage_value(&self, mut usage: u32, bit_width: usize) -> u32 {
+        if bit_width <= 16 {
+            usage |= (self.usage_page as u32) << 16;
         }
 
-        let mut visitor = Visitor::new(other.as_ref());
-        self.visit(&mut visitor);
-        visitor.valid()
+        usage
+    }
+}
+struct FieldUsagesIter<'r> {
+    partial_descriptor: &'r [u8],
+    state: FieldUsagesIterState,
+}
+impl<'r> Iterator for FieldUsagesIter<'r> {
+    type Item = FieldUsageValue;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        struct Visitor<'s> {
+            item: Option<FieldUsageValue>,
+            state: &'s mut FieldUsagesIterState,
+        }
+        impl<'s> ItemVisitor<'_> for Visitor<'s> {
+            fn visit_usage(&mut self, usage: u32, bit_width: usize) {
+                self.item = Some(FieldUsageValue::Value(
+                    self.state.process_usage_value(usage, bit_width),
+                ));
+            }
+
+            fn visit_usage_minimum(&mut self, usage_minimum: u32, bit_width: usize) {
+                self.state.usage_min =
+                    Some(self.state.process_usage_value(usage_minimum, bit_width));
+            }
+
+            fn visit_usage_maximum(&mut self, usage_maximum: u32, bit_width: usize) {
+                self.state.usage_max =
+                    Some(self.state.process_usage_value(usage_maximum, bit_width));
+            }
+
+            fn visit_usage_page(&mut self, usage_page: u16) {
+                self.state.usage_page = usage_page;
+            }
+        }
+
+        let mut visitor = Visitor {
+            item: None,
+            state: &mut self.state,
+        };
+        loop {
+            self.partial_descriptor =
+                visit_next_report_item(self.partial_descriptor, &mut visitor).unwrap_or_default();
+
+            if let Some(item) = visitor.item.take() {
+                return Some(item);
+            }
+
+            if self.partial_descriptor.is_empty() {
+                break;
+            }
+        }
+
+        // Only the last min/max combo wins, after all other items have been emitted.
+        if let (Some(min), Some(max)) = (
+            visitor.state.usage_min.take(),
+            visitor.state.usage_max.take(),
+        ) {
+            return Some(FieldUsageValue::Range(min, max));
+        }
+
+        None
     }
 }
 
@@ -709,7 +655,7 @@ trait DescriptorVisitor {
         let _ = report_type;
     }
 
-    fn visit_field<'r>(&mut self, field: HidField<'r>, parts: ItemParts) {
+    fn visit_field(&mut self, field: HidField, parts: ItemParts) {
         let _ = field;
         let _ = parts;
     }
@@ -729,20 +675,22 @@ trait DescriptorVisitor {
 }
 
 #[derive(Debug)]
-struct DescriptorParser<'r, 'v, V> {
+struct DescriptorParser<'v, V> {
     visitor: &'v mut V,
+    offset: usize,
     global_state: [Option<GlobalState>; 4],
-    local_state: LocalState<'r>,
+    local_state: LocalState,
     last_field_type: Option<(Option<u8>, ReportType)>,
 }
 
-impl<'r, 'v, V> DescriptorParser<'r, 'v, V>
+impl<'v, V> DescriptorParser<'v, V>
 where
     V: DescriptorVisitor,
 {
     pub fn new(visitor: &'v mut V) -> Self {
         Self {
             visitor,
+            offset: 0,
             global_state: [const { None }; 4],
             local_state: LocalState::default(),
             last_field_type: None,
@@ -779,26 +727,29 @@ where
         self.visitor.visit_report_start(report_id, report_type);
     }
 
-    fn build_field(&mut self) -> HidField<'r> {
-        std::mem::take(&mut self.local_state).create_field(self.global_state())
+    fn build_field(&mut self) -> HidField {
+        let local_state = std::mem::take(&mut self.local_state);
+        let offset = self.offset;
+        let global_state = &*self.global_state();
+        local_state.create_field(global_state, offset)
     }
 }
 
-impl<'r, 'v, V> ItemVisitor<'r> for DescriptorParser<'r, 'v, V>
+impl<'v, V> ItemVisitor<'_> for DescriptorParser<'v, V>
 where
     V: DescriptorVisitor,
 {
-    fn visit_item(&mut self, item_tag: ItemTag, partial_descriptor: &'r [u8]) {
-        if self.local_state.first_usage().is_some()
-            || !matches!(
+    fn visit_item(&mut self, item_tag: ItemTag, item_size: usize) {
+        if self.local_state.usage_start().is_none()
+            && matches!(
                 *item_tag,
                 ItemTagMask::Usage | ItemTagMask::UsageMinimum | ItemTagMask::UsageMaximum
             )
         {
-            return;
+            self.local_state.set_usage_start(self.offset);
         }
 
-        self.local_state.set_first_usage(partial_descriptor);
+        self.offset += item_size;
     }
 
     fn visit_input(&mut self, parts: ItemParts) {
@@ -949,65 +900,45 @@ mod test {
 
     #[test]
     fn field_usages() {
-        let mut visitor = MockFieldUsageVisitor::new();
-
         #[rustfmt::skip]
+        let descriptor = &[
+            0x09, 0xAB,       // Usage
+            0x09, 0xCD,       // Usage
+            0x0A, 0xAD, 0xDE, // Usage (two-byte)
+        ];
+
         let usages = FieldUsages {
-            usage_page: None,
-            descriptor: &[
-                0x09, 0xAB,       // Usage
-                0x09, 0xCD,       // Usage
-                0x0A, 0xAD, 0xDE, // Usage (two-byte)
-            ],
+            usage_page: 0,
+            descriptor_range: 0..descriptor.len(),
+            size_hint: 3,
         };
 
-        let mut seq = Sequence::new();
-        visitor
-            .expect_visit_usage()
-            .once()
-            .with(eq(0xAB))
-            .return_const(())
-            .in_sequence(&mut seq);
-        visitor
-            .expect_visit_usage()
-            .once()
-            .with(eq(0xCD))
-            .return_const(())
-            .in_sequence(&mut seq);
-        visitor
-            .expect_visit_usage()
-            .once()
-            .with(eq(0xDEAD))
-            .return_const(())
-            .in_sequence(&mut seq);
-
-        usages.visit(&mut visitor);
+        let mut iter = usages.iter(descriptor);
+        assert_eq!(iter.next().unwrap(), FieldUsageValue::Value(0xAB));
+        assert_eq!(iter.next().unwrap(), FieldUsageValue::Value(0xCD));
+        assert_eq!(iter.next().unwrap(), FieldUsageValue::Value(0xDEAD));
+        assert!(iter.next().is_none());
     }
 
     #[test]
     fn field_usages_min_max() {
-        let mut visitor = MockFieldUsageVisitor::new();
+        let descriptor = &[
+            // First min/max will be overwritten by later occurances.
+            0x19, 0x99, // Usage min
+            0x29, 0xAA, // Usage max
+            0x19, 0xBE, // Usage min
+            0x29, 0xEF, // Usage max
+        ];
 
-        #[rustfmt::skip]
         let usages = FieldUsages {
-            usage_page: None,
-            descriptor: &[
-                // First min/max will be overwritten by later occurances.
-                0x19, 0x99, // Usage min
-                0x29, 0xAA, // Usage max
-
-                0x19, 0xBE, // Usage min
-                0x29, 0xEF, // Usage max
-            ],
+            usage_page: 0,
+            descriptor_range: 0..descriptor.len(),
+            size_hint: 3,
         };
 
-        visitor
-            .expect_visit_range()
-            .once()
-            .with(eq(0xBE), eq(0xEF))
-            .return_const(());
-
-        usages.visit(&mut visitor);
+        let mut iter = usages.iter(descriptor);
+        assert_eq!(iter.next().unwrap(), FieldUsageValue::Range(0xBE, 0xEF));
+        assert!(iter.next().is_none());
     }
 
     #[test]
@@ -1066,7 +997,8 @@ mod test {
             .once()
             .withf(|field, parts| {
                 field.logical.unwrap() == MinMax { min: 0, max: 1 }
-                    && field.usage == [FieldUsageValue::Range(0x0700E0, 0x0700E7)]
+                    && field.usage.iter(descriptor).collect::<Vec<_>>()
+                        == [FieldUsageValue::Range(0x0700E0, 0x0700E7)]
                     && field.report_size.unwrap() == 1
                     && field.report_count.unwrap() == 8
                     && parts.data()
@@ -1080,7 +1012,7 @@ mod test {
             .expect_visit_field()
             .once()
             .withf(|field, parts| {
-                field.usage == []
+                field.usage.is_empty()
                     && field.report_size.unwrap() == 8
                     && field.report_count.unwrap() == 1
                     && parts.constant()
@@ -1093,7 +1025,8 @@ mod test {
             .once()
             .withf(|field, parts| {
                 field.logical.unwrap() == MinMax { min: 0, max: 0x65 }
-                    && field.usage == [FieldUsageValue::Range(0x070000, 0x070065)]
+                    && field.usage.iter(descriptor).collect::<Vec<_>>()
+                        == [FieldUsageValue::Range(0x070000, 0x070065)]
                     && field.report_size.unwrap() == 8
                     && field.report_count.unwrap() == 6
                     && parts.data()
@@ -1164,7 +1097,8 @@ mod test {
             .once()
             .withf(|field, parts| {
                 field.logical.unwrap() == MinMax { min: 0, max: 1 }
-                    && field.usage == [FieldUsageValue::Range(0x0700E0, 0x0700E7)]
+                    && field.usage.iter(descriptor).collect::<Vec<_>>()
+                        == [FieldUsageValue::Range(0x0700E0, 0x0700E7)]
                     && field.report_size.unwrap() == 1
                     && field.report_count.unwrap() == 8
                     && parts.data()
@@ -1179,7 +1113,8 @@ mod test {
             .once()
             .withf(|field, parts| {
                 field.logical.unwrap() == MinMax { min: 0, max: 1 }
-                    && field.usage == [FieldUsageValue::Range(0x070000, 0x0700EF)]
+                    && field.usage.iter(descriptor).collect::<Vec<_>>()
+                        == [FieldUsageValue::Range(0x070000, 0x0700EF)]
                     && field.report_size.unwrap() == 1
                     && field.report_count.unwrap() == 240
                     && parts.data()
