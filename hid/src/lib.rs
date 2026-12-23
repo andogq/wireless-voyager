@@ -1,347 +1,23 @@
-use std::ops::Range;
+//! Utilities to operate on HID descriptors and reports.
+//!
+//! # Terminology
+//!
+//! - **Collection:** identifies a relationship between two or more data (`Input`, `Output`,
+//!   `Feature`).
+//!
+//! - **Report descriptor:** provides a description of the data provided by each control in
+//!   a device.
+//! - **Item:** A component of a report descriptor, which will at least contain the type, tag, and
+//!   size.
 
 use derive_more::{Deref, DerefMut};
-use strum::FromRepr;
-use thiserror::Error;
+
+use crate::descriptor::*;
+
+mod descriptor;
 
 mod parser;
 mod storage;
-
-#[derive(Clone, Copy, Debug, FromRepr, PartialEq)]
-#[repr(u8)]
-enum ItemTagMask {
-    // Main items
-    Input = 0x80,
-    Output = 0x90,
-    Feature = 0xB0,
-    Collection = 0xA0,
-    EndCollection = 0xC0,
-
-    // Global items
-    UsagePage = 0x04,
-    LogicalMinimum = 0x14,
-    LogicalMaximum = 0x24,
-    PhysicalMinimum = 0x34,
-    PhysicalMaximum = 0x44,
-    UnitExponent = 0x54,
-    Unit = 0x64,
-    ReportSize = 0x74,
-    ReportId = 0x84,
-    ReportCount = 0x94,
-    Push = 0xA4,
-    Pop = 0xB4,
-
-    // Local items
-    Usage = 0x08,
-    UsageMinimum = 0x18,
-    UsageMaximum = 0x28,
-    DesignatorIndex = 0x38,
-    DesignatorMinimum = 0x48,
-    DesignatorMaximum = 0x58,
-    StringIndex = 0x78,
-    StringMinimum = 0x88,
-    StringMaximum = 0x98,
-    Delimiter = 0xA8,
-}
-
-impl ItemTagMask {
-    pub const MASK: u8 = 0b1111_1100;
-}
-
-#[derive(Clone, Copy, Debug, FromRepr, PartialEq)]
-#[repr(u8)]
-enum ItemSize {
-    S0 = 0x00,
-    S1 = 0x01,
-    S2 = 0x02,
-    S4 = 0x03,
-}
-impl ItemSize {
-    pub const MASK: u8 = 0b11;
-}
-impl From<ItemSize> for usize {
-    fn from(item_size: ItemSize) -> Self {
-        match item_size {
-            ItemSize::S0 => 0,
-            ItemSize::S1 => 1,
-            ItemSize::S2 => 2,
-            ItemSize::S4 => 2,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deref, PartialEq)]
-struct ItemTag {
-    #[deref]
-    mask: ItemTagMask,
-    size: ItemSize,
-}
-
-impl ItemTag {
-    pub fn size(&self) -> usize {
-        self.size as usize
-    }
-}
-
-#[derive(Clone, Debug, Error, PartialEq)]
-enum ItemTagError {
-    #[error("invalid item mask: {0:#X}")]
-    InvalidMask(u8),
-}
-
-impl TryFrom<u8> for ItemTag {
-    type Error = ItemTagError;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        let value_mask = value & ItemTagMask::MASK;
-        let mask =
-            ItemTagMask::from_repr(value_mask).ok_or(ItemTagError::InvalidMask(value_mask))?;
-        let size =
-            ItemSize::from_repr(value & ItemSize::MASK).expect("all 2-bit patterns are valid");
-        Ok(Self { mask, size })
-    }
-}
-
-macro_rules! data_parts {
-    ($name:ident($repr:ty) { $($bit:literal: { $($getter:ident = $value:literal;)* })* }) => {
-        #[derive(Clone, Copy, Debug)]
-        struct $name($repr);
-
-        impl $name {
-            #[allow(unused)]
-            fn new(value: $repr) -> Self {
-                Self(value)
-            }
-
-            $($(
-                #[allow(unused)]
-                fn $getter(&self) -> bool {
-                    (self.0 & (1 << $bit)) == ($value << $bit)
-                }
-            )*)*
-        }
-    };
-}
-
-data_parts!(ItemParts(u32) {
-    0: {
-        data = 0;
-        constant = 1;
-    }
-    1: {
-        array = 0;
-        variable = 1;
-    }
-    2: {
-        absolute = 0;
-        relative = 1;
-    }
-    3: {
-        no_wrap = 0;
-        wrap = 1;
-    }
-    4: {
-        linear = 0;
-        nonlinear = 1;
-    }
-    5: {
-        preferred_state = 0;
-        no_preferred_state = 1;
-    }
-    6: {
-        no_null_position = 0;
-        null_state = 1;
-    }
-    7: {
-        non_volatile = 0;
-        volatile = 1;
-    }
-    8: {
-        bit_field = 0;
-        buffered_bytes = 1;
-    }
-});
-
-#[derive(Clone, Copy, Debug, FromRepr, PartialEq, Eq)]
-#[repr(u8)]
-enum CollectionType {
-    Physical = 0x00,
-    Application = 0x01,
-    Logical = 0x02,
-    Report = 0x03,
-    NamedArray = 0x04,
-    UsageSwitch = 0x05,
-    UsageModifier = 0x06,
-    /// `0x07..=0x7F`
-    Reserved(u8),
-    /// `0x80..=0xFF`
-    Vendor(u8),
-}
-impl From<u8> for CollectionType {
-    fn from(value: u8) -> Self {
-        if let Some(data) = Self::from_repr(value) {
-            return data;
-        }
-
-        match value {
-            0x07..=0x7F => Self::Reserved(value),
-            0x80..=0xFF => Self::Vendor(value),
-            _ => unreachable!("should be handled with `from_repr`"),
-        }
-    }
-}
-
-trait ItemVisitor<'r> {
-    fn visit_item(&mut self, item_tag: ItemTag, item_size: usize) {
-        let _ = item_tag;
-        let _ = item_size;
-    }
-
-    fn visit_input(&mut self, parts: ItemParts) {
-        let _ = parts;
-    }
-    fn visit_output(&mut self, parts: ItemParts) {
-        let _ = parts;
-    }
-    fn visit_feature(&mut self, parts: ItemParts) {
-        let _ = parts;
-    }
-    fn visit_collection(&mut self, collection_type: CollectionType) {
-        let _ = collection_type;
-    }
-    fn visit_end_collection(&mut self) {}
-
-    fn visit_usage_page(&mut self, usage_page: u16) {
-        let _ = usage_page;
-    }
-    fn visit_logical_minimum(&mut self, logical_minimum: u32) {
-        let _ = logical_minimum;
-    }
-    fn visit_logical_maximum(&mut self, logical_maximum: u32) {
-        let _ = logical_maximum;
-    }
-    fn visit_physical_minimum(&mut self, physical_minimum: u32) {
-        let _ = physical_minimum;
-    }
-    fn visit_physical_maximum(&mut self, physical_maximum: u32) {
-        let _ = physical_maximum;
-    }
-    fn visit_unit_exponent(&mut self, unit_exponent: u32) {
-        let _ = unit_exponent;
-    }
-    fn visit_unit(&mut self, unit: u32) {
-        let _ = unit;
-    }
-    fn visit_report_size(&mut self, report_size: u32) {
-        let _ = report_size;
-    }
-    fn visit_report_id(&mut self, report_id: u8) {
-        let _ = report_id;
-    }
-    fn visit_report_count(&mut self, report_count: u32) {
-        let _ = report_count;
-    }
-    fn visit_push(&mut self) {}
-    fn visit_pop(&mut self) {}
-
-    fn visit_usage(&mut self, usage: u32, bit_width: usize) {
-        let _ = usage;
-        let _ = bit_width;
-    }
-    fn visit_usage_minimum(&mut self, usage_minimum: u32, bit_width: usize) {
-        let _ = usage_minimum;
-        let _ = bit_width;
-    }
-    fn visit_usage_maximum(&mut self, usage_maximum: u32, bit_width: usize) {
-        let _ = usage_maximum;
-        let _ = bit_width;
-    }
-    fn visit_designator_index(&mut self, designator_index: u32) {
-        let _ = designator_index;
-    }
-    fn visit_designator_minimum(&mut self, designator_minimum: u32) {
-        let _ = designator_minimum;
-    }
-    fn visit_designator_maximum(&mut self, designator_maximum: u32) {
-        let _ = designator_maximum;
-    }
-    fn visit_string_index(&mut self, string_index: u32) {
-        let _ = string_index;
-    }
-    fn visit_string_minimum(&mut self, string_minimum: u32) {
-        let _ = string_minimum;
-    }
-    fn visit_string_maximum(&mut self, string_maximum: u32) {
-        let _ = string_maximum;
-    }
-    fn visit_delimiter(&mut self, delimiter: u32) {
-        let _ = delimiter;
-    }
-}
-
-fn visit_next_report_item<'r>(
-    report_descriptor: &'r [u8],
-    visitor: &mut impl ItemVisitor<'r>,
-) -> Option<&'r [u8]> {
-    let item_tag_byte = *report_descriptor.first()?;
-    let item_tag = ItemTag::try_from(item_tag_byte).unwrap();
-
-    visitor.visit_item(item_tag, item_tag.size() + 1);
-
-    let bit_width = item_tag.size();
-    let (data, remaining) = report_descriptor[1..].split_at(bit_width);
-    assert_eq!(data.len(), item_tag.size());
-
-    // `data` may be 0-4 bytes. Turn whatever we do have from LE bytes into a u32.
-    let data = data
-        .iter()
-        .rev()
-        .fold(0, |data, &byte| (data << 8) | byte as u32);
-
-    match *item_tag {
-        ItemTagMask::Input => visitor.visit_input(ItemParts::new(data)),
-        ItemTagMask::Output => visitor.visit_output(ItemParts::new(data)),
-        ItemTagMask::Feature => visitor.visit_feature(ItemParts::new(data)),
-        ItemTagMask::Collection => visitor.visit_collection(CollectionType::from(data as u8)),
-        ItemTagMask::EndCollection => visitor.visit_end_collection(),
-
-        ItemTagMask::UsagePage => visitor.visit_usage_page(data as u16),
-        ItemTagMask::LogicalMinimum => visitor.visit_logical_minimum(data),
-        ItemTagMask::LogicalMaximum => visitor.visit_logical_maximum(data),
-        ItemTagMask::PhysicalMinimum => visitor.visit_physical_minimum(data),
-        ItemTagMask::PhysicalMaximum => visitor.visit_physical_maximum(data),
-        ItemTagMask::UnitExponent => visitor.visit_unit_exponent(data),
-        ItemTagMask::Unit => visitor.visit_unit(data),
-        ItemTagMask::ReportSize => visitor.visit_report_size(data),
-        ItemTagMask::ReportId => visitor.visit_report_id(data as u8),
-        ItemTagMask::ReportCount => visitor.visit_report_count(data),
-        ItemTagMask::Push => visitor.visit_push(),
-        ItemTagMask::Pop => visitor.visit_pop(),
-
-        ItemTagMask::Usage => visitor.visit_usage(data, bit_width),
-        ItemTagMask::UsageMinimum => visitor.visit_usage_minimum(data, bit_width),
-        ItemTagMask::UsageMaximum => visitor.visit_usage_maximum(data, bit_width),
-        ItemTagMask::DesignatorIndex => visitor.visit_designator_index(data),
-        ItemTagMask::DesignatorMinimum => visitor.visit_designator_minimum(data),
-        ItemTagMask::DesignatorMaximum => visitor.visit_designator_maximum(data),
-        ItemTagMask::StringIndex => visitor.visit_string_index(data),
-        ItemTagMask::StringMinimum => visitor.visit_string_minimum(data),
-        ItemTagMask::StringMaximum => visitor.visit_string_maximum(data),
-        ItemTagMask::Delimiter => visitor.visit_delimiter(data),
-    }
-
-    Some(remaining)
-}
-
-fn parse_report_items<'r>(mut report_descriptor: &'r [u8], visitor: &mut impl ItemVisitor<'r>) {
-    while let Some(remaining) = visit_next_report_item(report_descriptor, visitor) {
-        assert_ne!(
-            report_descriptor, remaining,
-            "parsing must advance descriptor"
-        );
-        report_descriptor = remaining;
-    }
-}
 
 macro_rules! state_table_fields {
     (#getter $getter:ident, $field:ident, $mask:expr, $ty:ty) => {
@@ -441,7 +117,7 @@ state_table_fields! {
 }
 
 impl LocalState {
-    fn create_field(self, state: &GlobalState, offset: usize) -> HidField {
+    fn create_field(&self, state: &GlobalState, main_item_start: usize) -> HidField {
         HidField {
             report_size: state.report_size(),
             report_count: state.report_count(),
@@ -461,16 +137,7 @@ impl LocalState {
             },
             unit_exponent: state.unit_exponent(),
             unit: state.unit(),
-            usage: self
-                .usage_start()
-                .map(|start| {
-                    FieldUsages::new(
-                        state.usage_page().unwrap_or(0),
-                        start..offset,
-                        self.usage_size_hint().unwrap_or(0),
-                    )
-                })
-                .unwrap_or_default(),
+            usage: FieldUsages::new(main_item_start, self.usage_size_hint().unwrap_or(0)),
 
             // TODO: These need to be modelled properly.
             designator: MinMaxIndex::default(),
@@ -532,28 +199,89 @@ struct HidField {
 
 #[derive(Clone, Debug, Default)]
 struct FieldUsages {
-    usage_page: u16,
-    descriptor_range: Range<usize>,
+    /// Number of items after which these usages begin.
+    offset: usize,
+    /// Number of usage items which will be encountered.
+    ///
+    /// Note: This will not necessarily be the total number of `Usage` items, as min/max are
+    /// individually counted.
     size_hint: usize,
 }
 impl FieldUsages {
-    pub fn new(usage_page: u16, descriptor_range: Range<usize>, size_hint: usize) -> Self {
-        Self {
-            usage_page,
-            descriptor_range,
-            size_hint,
-        }
+    pub fn new(offset: usize, size_hint: usize) -> Self {
+        Self { offset, size_hint }
     }
 
     pub fn is_empty(&self) -> bool {
         self.size_hint == 0
     }
 
-    pub fn iter<'r>(&self, descriptor: &'r [u8]) -> FieldUsagesIter<'r> {
-        FieldUsagesIter {
-            partial_descriptor: &descriptor[self.descriptor_range.clone()],
-            state: FieldUsagesIterState::new(self.usage_page),
+    pub fn iter(&self, descriptor: &[u8]) -> impl Iterator<Item = FieldUsageValue> {
+        use ReportDescriptorItem::*;
+
+        enum Output {
+            /// Nothing to output.
+            None,
+            /// A usage item.
+            Usage(u32),
+            /// A main item.
+            Main(Option<(u32, u32)>),
         }
+
+        parse_report_descriptor(descriptor)
+            .map({
+                let mut usage_page = 0;
+                let mut usage_min = None::<UsageValue>;
+                let mut usage_max = None::<UsageValue>;
+
+                move |item| {
+                    // Emit min/max range.
+                    if item.is_main_item() {
+                        return Output::Main(
+                            if let (Some(min), Some(max)) = (usage_min.take(), usage_max.take()) {
+                                Some((min.value(usage_page), max.value(usage_page)))
+                            } else {
+                                None
+                            },
+                        );
+                    }
+
+                    match item {
+                        // Capture state.
+                        UsagePage(page) => usage_page = page,
+                        UsageMinimum(minimum) => usage_min = Some(minimum),
+                        UsageMaximum(maximum) => usage_max = Some(maximum),
+                        // Emit usage value.
+                        Usage(usage) => {
+                            return Output::Usage(usage.value(usage_page));
+                        }
+                        _ => {}
+                    }
+
+                    Output::None
+                }
+            })
+            // Skip over preceeding items.
+            .skip(self.offset)
+            .take_while({
+                let mut main_encountered = false;
+                move |item| {
+                    if main_encountered {
+                        return false;
+                    }
+
+                    if matches!(item, Output::Main(_)) {
+                        main_encountered = true;
+                    }
+
+                    true
+                }
+            })
+            .filter_map(|item| match item {
+                Output::Usage(usage) => Some(FieldUsageValue::Value(usage)),
+                Output::Main(Some((min, max))) => Some(FieldUsageValue::Range(min, max)),
+                _ => None,
+            })
     }
 }
 
@@ -563,91 +291,6 @@ enum FieldUsageValue {
     Range(u32, u32),
 }
 
-struct FieldUsagesIterState {
-    usage_page: u16,
-    usage_min: Option<u32>,
-    usage_max: Option<u32>,
-}
-impl FieldUsagesIterState {
-    fn new(usage_page: u16) -> Self {
-        Self {
-            usage_page,
-            usage_min: None,
-            usage_max: None,
-        }
-    }
-
-    fn process_usage_value(&self, mut usage: u32, bit_width: usize) -> u32 {
-        if bit_width <= 16 {
-            usage |= (self.usage_page as u32) << 16;
-        }
-
-        usage
-    }
-}
-struct FieldUsagesIter<'r> {
-    partial_descriptor: &'r [u8],
-    state: FieldUsagesIterState,
-}
-impl<'r> Iterator for FieldUsagesIter<'r> {
-    type Item = FieldUsageValue;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        struct Visitor<'s> {
-            item: Option<FieldUsageValue>,
-            state: &'s mut FieldUsagesIterState,
-        }
-        impl<'s> ItemVisitor<'_> for Visitor<'s> {
-            fn visit_usage(&mut self, usage: u32, bit_width: usize) {
-                self.item = Some(FieldUsageValue::Value(
-                    self.state.process_usage_value(usage, bit_width),
-                ));
-            }
-
-            fn visit_usage_minimum(&mut self, usage_minimum: u32, bit_width: usize) {
-                self.state.usage_min =
-                    Some(self.state.process_usage_value(usage_minimum, bit_width));
-            }
-
-            fn visit_usage_maximum(&mut self, usage_maximum: u32, bit_width: usize) {
-                self.state.usage_max =
-                    Some(self.state.process_usage_value(usage_maximum, bit_width));
-            }
-
-            fn visit_usage_page(&mut self, usage_page: u16) {
-                self.state.usage_page = usage_page;
-            }
-        }
-
-        let mut visitor = Visitor {
-            item: None,
-            state: &mut self.state,
-        };
-        loop {
-            self.partial_descriptor =
-                visit_next_report_item(self.partial_descriptor, &mut visitor).unwrap_or_default();
-
-            if let Some(item) = visitor.item.take() {
-                return Some(item);
-            }
-
-            if self.partial_descriptor.is_empty() {
-                break;
-            }
-        }
-
-        // Only the last min/max combo wins, after all other items have been emitted.
-        if let (Some(min), Some(max)) = (
-            visitor.state.usage_min.take(),
-            visitor.state.usage_max.take(),
-        ) {
-            return Some(FieldUsageValue::Range(min, max));
-        }
-
-        None
-    }
-}
-
 #[cfg_attr(test, mockall::automock)]
 trait DescriptorVisitor {
     fn visit_report_start(&mut self, report_id: Option<u8>, report_type: ReportType) {
@@ -655,204 +298,135 @@ trait DescriptorVisitor {
         let _ = report_type;
     }
 
-    fn visit_field(&mut self, field: HidField, parts: ItemParts) {
+    fn visit_field(&mut self, field: HidField, parts: MainItemParts) {
         let _ = field;
         let _ = parts;
     }
 
-    fn visit_collection_start(
-        &mut self,
-        collection_type: CollectionType,
-        usage_page: Option<u16>,
-        usage: Option<u32>,
-    ) {
+    fn visit_collection_start(&mut self, collection_type: CollectionItemParts, usage: Option<u32>) {
         let _ = collection_type;
-        let _ = usage_page;
         let _ = usage;
     }
 
     fn visit_collection_end(&mut self) {}
 }
 
-#[derive(Debug)]
-struct DescriptorParser<'v, V> {
-    visitor: &'v mut V,
-    offset: usize,
-    global_state: [Option<GlobalState>; 4],
-    local_state: LocalState,
-    last_field_type: Option<(Option<u8>, ReportType)>,
-}
+pub fn visit_descriptor<V: DescriptorVisitor>(descriptor: &[u8], visitor: &mut V) {
+    use ReportDescriptorItem::*;
 
-impl<'v, V> DescriptorParser<'v, V>
-where
-    V: DescriptorVisitor,
-{
-    pub fn new(visitor: &'v mut V) -> Self {
-        Self {
-            visitor,
-            offset: 0,
-            global_state: [const { None }; 4],
-            local_state: LocalState::default(),
-            last_field_type: None,
-        }
-    }
+    let mut global_state = [const { None::<GlobalState> }; 4];
+    let mut local_state = LocalState::default();
 
-    fn global_state_index(&self) -> usize {
-        self.global_state
+    // Offset to the start of this current main item.
+    let mut main_item_start = 0;
+    let mut last_field_type = None;
+
+    let mut try_visit_report_start =
+        |state: &GlobalState, visitor: &mut V, report_type: ReportType| {
+            let report_id = state.report_id();
+
+            if let Some(last_field_type) = last_field_type
+                && last_field_type == (report_id, report_type)
+            {
+                return;
+            }
+
+            last_field_type = Some((report_id, report_type));
+            visitor.visit_report_start(report_id, report_type);
+        };
+
+    for (i, item) in parse_report_descriptor(descriptor).enumerate() {
+        let current_state_index = global_state
             .iter()
             .enumerate()
             .rev()
             .find(|(_, state)| state.is_some())
-            .map(|(index, _)| index)
-            .unwrap_or(0)
-    }
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let current_state = global_state[current_state_index].get_or_insert_default();
 
-    fn global_state(&mut self) -> &mut GlobalState {
-        self.global_state[self.global_state_index()].get_or_insert_default()
-    }
+        match item {
+            Input(parts) => {
+                try_visit_report_start(current_state, visitor, ReportType::Input);
+                visitor.visit_field(
+                    local_state.create_field(current_state, main_item_start),
+                    parts,
+                );
+            }
+            Output(parts) => {
+                try_visit_report_start(current_state, visitor, ReportType::Output);
+                visitor.visit_field(
+                    local_state.create_field(current_state, main_item_start),
+                    parts,
+                );
+            }
+            Feature(parts) => {
+                try_visit_report_start(current_state, visitor, ReportType::Feature);
+                visitor.visit_field(
+                    local_state.create_field(current_state, main_item_start),
+                    parts,
+                );
+            }
+            Collection(collection_type) => {
+                visitor.visit_collection_start(collection_type, local_state.last_usage_value());
+            }
+            EndCollection => {
+                visitor.visit_collection_end();
+            }
 
-    /// If this is the first encounter of this report type (or report ID), call
-    /// [`DescriptorVisitor::visit_report_start`].
-    fn try_visit_report_start(&mut self, report_type: ReportType) {
-        let state = self.global_state();
-        let report_id = state.report_id();
+            UsagePage(usage_page) => current_state.set_usage_page(usage_page),
+            LogicalMinimum(logical_minimum) => current_state.set_logical_minimum(logical_minimum),
+            LogicalMaximum(logical_maximum) => current_state.set_logical_maximum(logical_maximum),
+            PhysicalMinimum(physical_minimum) => {
+                current_state.set_physical_minimum(physical_minimum)
+            }
+            PhysicalMaximum(physical_maximum) => {
+                current_state.set_physical_maximum(physical_maximum)
+            }
+            UnitExponent(unit_exponent) => current_state.set_unit_exponent(unit_exponent),
+            Unit(unit) => current_state.set_unit(unit),
+            ReportSize(report_size) => current_state.set_report_size(report_size),
+            ReportId(report_id) => current_state.set_report_id(report_id),
+            ReportCount(report_count) => current_state.set_report_count(report_count),
+            Push => {
+                global_state[current_state_index + 1] = Some(current_state.clone());
+            }
+            Pop => {
+                global_state[current_state_index] = None;
+            }
 
-        if let Some(last_field_type) = self.last_field_type
-            && last_field_type == (report_id, report_type)
-        {
-            return;
+            Usage(usage) => {
+                local_state
+                    .set_last_usage_value(usage.value(current_state.usage_page().unwrap_or(0)));
+
+                let size_hint = local_state.usage_size_hint().unwrap_or(0);
+                local_state.set_usage_size_hint(size_hint + 1);
+            }
+            UsageMinimum(_) | UsageMaximum(_) => {
+                let size_hint = local_state.usage_size_hint().unwrap_or(0);
+                local_state.set_usage_size_hint(size_hint + 1);
+            }
+            DesignatorIndex(designator_index) => local_state.set_designator_index(designator_index),
+            DesignatorMinimum(designator_minimum) => {
+                local_state.set_designator_minimum(designator_minimum)
+            }
+            DesignatorMaximum(designator_maximum) => {
+                local_state.set_designator_maximum(designator_maximum)
+            }
+            StringIndex(string_index) => local_state.set_string_index(string_index),
+            StringMinimum(string_minimum) => local_state.set_string_minimum(string_minimum),
+            StringMaximum(string_maximum) => local_state.set_string_maximum(string_maximum),
+            Delimiter(_delimiter) => unimplemented!("delimiters not supported"),
         }
 
-        self.last_field_type = Some((report_id, report_type));
-        self.visitor.visit_report_start(report_id, report_type);
-    }
+        if item.is_main_item() {
+            // Mark the beginning of the next main item.
+            main_item_start = i + 1;
 
-    fn build_field(&mut self) -> HidField {
-        let local_state = std::mem::take(&mut self.local_state);
-        let offset = self.offset;
-        let global_state = &*self.global_state();
-        local_state.create_field(global_state, offset)
-    }
-}
-
-impl<'v, V> ItemVisitor<'_> for DescriptorParser<'v, V>
-where
-    V: DescriptorVisitor,
-{
-    fn visit_item(&mut self, item_tag: ItemTag, item_size: usize) {
-        if self.local_state.usage_start().is_none()
-            && matches!(
-                *item_tag,
-                ItemTagMask::Usage | ItemTagMask::UsageMinimum | ItemTagMask::UsageMaximum
-            )
-        {
-            self.local_state.set_usage_start(self.offset);
+            // Ensure local state is reset for next item.
+            local_state = LocalState::default();
         }
-
-        self.offset += item_size;
     }
-
-    fn visit_input(&mut self, parts: ItemParts) {
-        self.try_visit_report_start(ReportType::Input);
-        let field = self.build_field();
-        self.visitor.visit_field(field, parts);
-    }
-    fn visit_output(&mut self, parts: ItemParts) {
-        self.try_visit_report_start(ReportType::Output);
-        let field = self.build_field();
-        self.visitor.visit_field(field, parts);
-    }
-    fn visit_feature(&mut self, parts: ItemParts) {
-        self.try_visit_report_start(ReportType::Feature);
-        let field = self.build_field();
-        self.visitor.visit_field(field, parts);
-    }
-    fn visit_collection(&mut self, collection_type: CollectionType) {
-        let state = self.global_state();
-        let usage_page = state.usage_page();
-        self.visitor.visit_collection_start(
-            collection_type,
-            usage_page,
-            self.local_state.last_usage_value(),
-        );
-        self.build_field();
-    }
-    fn visit_end_collection(&mut self) {
-        self.visitor.visit_collection_end();
-        self.build_field();
-    }
-
-    fn visit_usage_page(&mut self, usage_page: u16) {
-        self.global_state().set_usage_page(usage_page);
-    }
-    fn visit_logical_minimum(&mut self, logical_minimum: u32) {
-        self.global_state().set_logical_minimum(logical_minimum);
-    }
-    fn visit_logical_maximum(&mut self, logical_maximum: u32) {
-        self.global_state().set_logical_maximum(logical_maximum);
-    }
-    fn visit_physical_minimum(&mut self, physical_minimum: u32) {
-        self.global_state().set_physical_minimum(physical_minimum);
-    }
-    fn visit_physical_maximum(&mut self, physical_maximum: u32) {
-        self.global_state().set_physical_maximum(physical_maximum);
-    }
-    fn visit_unit_exponent(&mut self, unit_exponent: u32) {
-        self.global_state().set_unit_exponent(unit_exponent);
-    }
-    fn visit_unit(&mut self, unit: u32) {
-        self.global_state().set_unit(unit);
-    }
-    fn visit_report_size(&mut self, report_size: u32) {
-        self.global_state().set_report_size(report_size);
-    }
-    fn visit_report_id(&mut self, report_id: u8) {
-        self.global_state().set_report_id(report_id);
-    }
-    fn visit_report_count(&mut self, report_count: u32) {
-        self.global_state().set_report_count(report_count);
-    }
-    fn visit_push(&mut self) {
-        let index = self.global_state_index();
-        assert!(
-            index + 1 < self.global_state.len(),
-            "stack must fit new state"
-        );
-        self.global_state[index + 1] = self.global_state[index].clone();
-    }
-    fn visit_pop(&mut self) {
-        self.global_state[self.global_state_index()] = None;
-    }
-
-    fn visit_usage(&mut self, usage: u32, _bit_width: usize) {
-        self.local_state.set_last_usage_value(usage);
-    }
-    fn visit_designator_index(&mut self, designator_index: u32) {
-        self.local_state.set_designator_index(designator_index);
-    }
-    fn visit_designator_minimum(&mut self, designator_minimum: u32) {
-        self.local_state.set_designator_minimum(designator_minimum);
-    }
-    fn visit_designator_maximum(&mut self, designator_maximum: u32) {
-        self.local_state.set_designator_maximum(designator_maximum);
-    }
-    fn visit_string_index(&mut self, string_index: u32) {
-        self.local_state.set_string_index(string_index);
-    }
-    fn visit_string_minimum(&mut self, string_minimum: u32) {
-        self.local_state.set_string_minimum(string_minimum);
-    }
-    fn visit_string_maximum(&mut self, string_maximum: u32) {
-        self.local_state.set_string_maximum(string_maximum);
-    }
-    fn visit_delimiter(&mut self, delimiter: u32) {
-        let _ = delimiter;
-        unimplemented!("delimiters not handled");
-    }
-}
-
-fn parse_report_descriptor(descriptor: &[u8], visitor: &mut impl DescriptorVisitor) {
-    parse_report_items(descriptor, &mut DescriptorParser::new(visitor));
 }
 
 #[cfg(test)]
@@ -863,23 +437,23 @@ mod test {
     use rstest::rstest;
 
     #[rstest]
-    #[case::physical(CollectionType::Physical, 0x00)]
-    #[case::application(CollectionType::Application, 0x01)]
-    #[case::logical(CollectionType::Logical, 0x02)]
-    #[case::report(CollectionType::Report, 0x03)]
-    #[case::named_array(CollectionType::NamedArray, 0x04)]
-    #[case::usage_switch(CollectionType::UsageSwitch, 0x05)]
-    #[case::usage_modifier(CollectionType::UsageModifier, 0x06)]
-    #[case::reserved(CollectionType::Reserved(0x5B), 0x5B)]
-    #[case::vendor(CollectionType::Vendor(0xDE), 0xDE)]
-    fn simple_collection(#[case] collection_type: CollectionType, #[case] value: u8) {
+    #[case::physical(CollectionItemParts::Physical, 0x00)]
+    #[case::application(CollectionItemParts::Application, 0x01)]
+    #[case::logical(CollectionItemParts::Logical, 0x02)]
+    #[case::report(CollectionItemParts::Report, 0x03)]
+    #[case::named_array(CollectionItemParts::NamedArray, 0x04)]
+    #[case::usage_switch(CollectionItemParts::UsageSwitch, 0x05)]
+    #[case::usage_modifier(CollectionItemParts::UsageModifier, 0x06)]
+    #[case::reserved(CollectionItemParts::Reserved(0x5B), 0x5B)]
+    #[case::vendor(CollectionItemParts::Vendor(0xDE), 0xDE)]
+    fn simple_collection(#[case] collection_type: CollectionItemParts, #[case] value: u8) {
         let mut visitor = MockDescriptorVisitor::new();
 
         let mut seq = Sequence::new();
         visitor
             .expect_visit_collection_start()
             .once()
-            .with(eq(collection_type), eq(None), eq(None))
+            .with(eq(collection_type), eq(None))
             .return_const(())
             .in_sequence(&mut seq);
         visitor
@@ -889,7 +463,7 @@ mod test {
             .in_sequence(&mut seq);
 
         #[rustfmt::skip]
-        parse_report_descriptor(
+        visit_descriptor(
             &[
                 0xA1, value, // Collection start
                 0xC0,        // Collection end
@@ -908,8 +482,7 @@ mod test {
         ];
 
         let usages = FieldUsages {
-            usage_page: 0,
-            descriptor_range: 0..descriptor.len(),
+            offset: 0,
             size_hint: 3,
         };
 
@@ -928,12 +501,12 @@ mod test {
             0x29, 0xAA, // Usage max
             0x19, 0xBE, // Usage min
             0x29, 0xEF, // Usage max
+            0x81, 0x00, // Input (Data, Array, Absolute)
         ];
 
         let usages = FieldUsages {
-            usage_page: 0,
-            descriptor_range: 0..descriptor.len(),
-            size_hint: 3,
+            offset: 0,
+            size_hint: 1,
         };
 
         let mut iter = usages.iter(descriptor);
@@ -978,11 +551,7 @@ mod test {
         visitor
             .expect_visit_collection_start()
             .once()
-            .with(
-                eq(CollectionType::Application),
-                eq(Some(0x01)),
-                eq(Some(0x06)),
-            )
+            .with(eq(CollectionItemParts::Application), eq(Some(0x010006)))
             .return_const(())
             .in_sequence(&mut seq);
         visitor
@@ -1001,9 +570,9 @@ mod test {
                         == [FieldUsageValue::Range(0x0700E0, 0x0700E7)]
                     && field.report_size.unwrap() == 1
                     && field.report_count.unwrap() == 8
-                    && parts.data()
-                    && parts.variable()
-                    && parts.absolute()
+                    && parts.is_data()
+                    && parts.is_variable()
+                    && parts.is_absolute()
             })
             .return_const(())
             .in_sequence(&mut seq);
@@ -1015,7 +584,7 @@ mod test {
                 field.usage.is_empty()
                     && field.report_size.unwrap() == 8
                     && field.report_count.unwrap() == 1
-                    && parts.constant()
+                    && parts.is_constant()
             })
             .return_const(())
             .in_sequence(&mut seq);
@@ -1029,9 +598,9 @@ mod test {
                         == [FieldUsageValue::Range(0x070000, 0x070065)]
                     && field.report_size.unwrap() == 8
                     && field.report_count.unwrap() == 6
-                    && parts.data()
-                    && parts.array()
-                    && parts.absolute()
+                    && parts.is_data()
+                    && parts.is_array()
+                    && parts.is_absolute()
             })
             .return_const(())
             .in_sequence(&mut seq);
@@ -1042,7 +611,7 @@ mod test {
             .return_const(())
             .in_sequence(&mut seq);
 
-        parse_report_descriptor(descriptor, &mut visitor);
+        visit_descriptor(descriptor, &mut visitor);
     }
 
     #[test]
@@ -1078,11 +647,7 @@ mod test {
         visitor
             .expect_visit_collection_start()
             .once()
-            .with(
-                eq(CollectionType::Application),
-                eq(Some(0x01)),
-                eq(Some(0x06)),
-            )
+            .with(eq(CollectionItemParts::Application), eq(Some(0x010006)))
             .return_const(())
             .in_sequence(&mut seq);
         visitor
@@ -1101,9 +666,9 @@ mod test {
                         == [FieldUsageValue::Range(0x0700E0, 0x0700E7)]
                     && field.report_size.unwrap() == 1
                     && field.report_count.unwrap() == 8
-                    && parts.data()
-                    && parts.variable()
-                    && parts.absolute()
+                    && parts.is_data()
+                    && parts.is_variable()
+                    && parts.is_absolute()
             })
             .return_const(())
             .in_sequence(&mut seq);
@@ -1113,13 +678,13 @@ mod test {
             .once()
             .withf(|field, parts| {
                 field.logical.unwrap() == MinMax { min: 0, max: 1 }
-                    && field.usage.iter(descriptor).collect::<Vec<_>>()
+                    && dbg!(field.usage.iter(descriptor).collect::<Vec<_>>())
                         == [FieldUsageValue::Range(0x070000, 0x0700EF)]
                     && field.report_size.unwrap() == 1
                     && field.report_count.unwrap() == 240
-                    && parts.data()
-                    && parts.variable()
-                    && parts.absolute()
+                    && parts.is_data()
+                    && parts.is_variable()
+                    && parts.is_absolute()
             })
             .return_const(())
             .in_sequence(&mut seq);
@@ -1130,6 +695,6 @@ mod test {
             .return_const(())
             .in_sequence(&mut seq);
 
-        parse_report_descriptor(descriptor, &mut visitor);
+        visit_descriptor(descriptor, &mut visitor);
     }
 }

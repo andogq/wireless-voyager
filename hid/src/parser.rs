@@ -1,6 +1,6 @@
 use std::ops::RangeInclusive;
 
-use crate::{DescriptorVisitor, FieldUsageValue, HidField, ItemParts, parse_report_descriptor};
+use crate::{DescriptorVisitor, FieldUsageValue, HidField, descriptor::*, visit_descriptor};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Instruction {
@@ -155,21 +155,21 @@ impl<'r, 'i> InstructionGenerator<'r, 'i> {
 }
 
 impl<'r, 'i> DescriptorVisitor for InstructionGenerator<'r, 'i> {
-    fn visit_field(&mut self, field: HidField, parts: ItemParts) {
+    fn visit_field(&mut self, field: HidField, parts: MainItemParts) {
         let report_size = field.report_size.unwrap();
         let report_count = field.report_count.unwrap();
 
-        if parts.constant() {
+        if parts.is_constant() {
             // Field has no usage, so skip over it.
             self.push_instruction(Instruction::SkipBits(report_size * report_count));
             return;
         };
 
-        assert!(parts.data() && parts.absolute());
+        assert!(parts.is_data() && parts.is_absolute());
 
         let usage = field.usage.iter(self.descriptor);
 
-        if parts.variable() {
+        if parts.is_variable() {
             for value in usage {
                 match value {
                     FieldUsageValue::Value(value) => {
@@ -208,12 +208,9 @@ impl<'r, 'i> DescriptorVisitor for InstructionGenerator<'r, 'i> {
     }
 }
 
-pub fn generate_instructions<const INSTRUCTION_COUNT: usize>(
-    descriptor: &[u8],
-    instructions: &mut [Instruction],
-) {
+pub fn generate_instructions(descriptor: &[u8], instructions: &mut [Instruction]) {
     let mut generator = InstructionGenerator::new(descriptor, instructions);
-    parse_report_descriptor(descriptor, &mut generator);
+    visit_descriptor(descriptor, &mut generator);
     generator.finish();
 }
 
@@ -233,10 +230,32 @@ mod test {
     use super::*;
 
     const DESCRIPTOR: &[u8] = &[
+        0x05, 0x01, // Usage page (generic desktop)
+        0x09, 0x06, // Usage (keyboard)
+        0xA1, 0x01, // Collection (application)
+        // Field 1 (modifier keys):
+        0x05, 0x07, // Usage Page (Keyboard/Keypad)
         0x19, 0xE0, // Usage Minimum (Left Control)
         0x29, 0xE7, // Usage Maximum (Right GUI)
+        0x15, 0x00, // Logical Minimum (0)
+        0x25, 0x01, // Logical Maximum (1)
+        0x75, 0x01, // Report Size (1)
+        0x95, 0x08, // Report Count (8)
+        0x81, 0x02, // Input (Data, Variable, Absolute)
+        // Field 2 (padding):
+        0x95, 0x01, // Report Count (1)
+        0x75, 0x08, // Report Size (8)
+        0x81, 0x01, // Input (Constant)
+        // Field 3 (key presses):
+        0x95, 0x06, // Report Count (6)
+        0x75, 0x08, // Report Size (8)
+        0x15, 0x00, // Logical Minimum (0)
+        0x25, 0x65, // Logical Maximum (101)
+        0x05, 0x07, // Usage Page (Keyboard/Keypad)
         0x19, 0x00, // Usage Minimum (0)
-        0x29, 0x65, // Usage Maximum (101))
+        0x29, 0x65, // Usage Maximum (101)
+        0x81, 0x00, // Input (Data, Array, Absolute)
+        0xC0, // End collection
     ];
     const PARSING_PROGRAM: &[Instruction] = &[
         // Modifier keys
@@ -272,13 +291,12 @@ mod test {
                     report_size: Some(1),
                     report_count: Some(8),
                     usage: FieldUsages {
-                        usage_page: 0x07,
-                        descriptor_range: 0..4,
+                        offset: 4,
                         size_hint: 2,
                     },
                     ..Default::default()
                 },
-                ItemParts(0x02),
+                MainItemParts::new(0x02),
             ),
             // Padding
             (
@@ -288,7 +306,7 @@ mod test {
                     usage: FieldUsages::default(),
                     ..Default::default()
                 },
-                ItemParts(0x01),
+                MainItemParts::new(0x01),
             ),
             // Key presses
             (
@@ -296,13 +314,12 @@ mod test {
                     report_size: Some(8),
                     report_count: Some(6),
                     usage: FieldUsages {
-                        usage_page: 0x07,
-                        descriptor_range: 4..8,
+                        offset: 19,
                         size_hint: 2,
                     },
                     ..Default::default()
                 },
-                ItemParts(0x00),
+                MainItemParts::new(0x00),
             ),
         ];
 
