@@ -8,8 +8,15 @@
 
 mod item;
 mod parse;
+mod state;
+mod visitor;
 
-pub use self::{item::*, parse::*};
+use self::{item::*, parse::*, state::*};
+
+pub use self::{
+    item::MainItemParts,
+    visitor::{DescriptorField, DescriptorVisitor, FieldUsage, FieldUsageValue, visit_descriptor},
+};
 
 /// A usage value, which is comprised of a usage page, and a usage ID. Access the usage value with
 /// [`Self::value`].
